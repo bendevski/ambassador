@@ -1,0 +1,14 @@
+{
+    "name": "ambassador",
+    "version": "0.1.0",
+    "description": "Signed, end-to-end-encrypted notes between agent sessions over ntfy.sh",
+    "private": true,
+    "type": "module",
+    "license": "MIT",
+    "engines": {
+        "node": ">=20"
+    },
+    "scripts": {
+        "test": "node --test amb.test.mjs"
+    }
+}
