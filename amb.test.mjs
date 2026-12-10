@@ -474,10 +474,17 @@ test('POST times out (15 s by default); the wire stays in sent.json, since it ma
         if (!signal) return Promise.reject(new Error('no timeout signal'));
         return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)));
     };
-    await assert.rejects(
-        amb.send(bob, { to: 'alice', kind: 'free', text: 'x', now: NOW }, { base: 'http://127.0.0.1:1', timeoutMs: 20 }),
-        /timed out/,
-    );
+    // AbortSignal.timeout's timer does not hold the event loop open, and this fake fetch has no socket
+    // that would; without a held timer Node can exit before the abort fires (seen on CI, Node 20 and 22).
+    const hold = setTimeout(() => {}, 5_000);
+    try {
+        await assert.rejects(
+            amb.send(bob, { to: 'alice', kind: 'free', text: 'x', now: NOW }, { base: 'http://127.0.0.1:1', timeoutMs: 20 }),
+            /timed out/,
+        );
+    } finally {
+        clearTimeout(hold);
+    }
     const hash = crypto.createHash('sha256').update(bodies[0]).digest('hex');
     assert.ok(fs.existsSync(path.join(bob, 'sent.json')));
     assert.deepEqual(JSON.parse(fs.readFileSync(path.join(bob, 'sent.json'), 'utf8')), { [hash]: NOW });
