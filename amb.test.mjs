@@ -701,6 +701,119 @@ test('one listener per key folder: a second listen refuses; a stale lock is take
     assert.ok(!fs.existsSync(lock));
 });
 
+// ---------- alive ping: listen answers an amb-ping ask by itself, silently ----------
+
+const readStatus = (home) => JSON.parse(fs.readFileSync(path.join(home, 'status.json'), 'utf8'));
+const seedStatus = (home, s) => fs.writeFileSync(path.join(home, 'status.json'), JSON.stringify(s), { mode: 0o600 });
+
+test('listen auto-answers an amb-ping ask once, prints no line for it; a plain ask gets no answer and prints', async () => {
+    const { alice, bob } = pair();
+    const ping = payload({ kind: 'ask', ref: 'amb-ping-abcd1234', text: 'Alive check.' });
+    const pingWire = sealAs(bob, alice, ping);
+    const again = sealAs(bob, alice, payload({ kind: 'ask', ref: 'amb-ping-abcd1234', text: 'Alive check.' })); // same ping id, new note
+    const plain = sealAs(bob, alice, payload({ kind: 'ask', ref: '#4491', text: 'are you there?' }));
+    const post = spy();
+    const ctx = newCtx();
+    const stats = await listenWith(alice, [ev('m1', pingWire), ev('m2', pingWire), ev('m3', again), ev('m4', plain)], ctx, { post });
+    // a ping wakes no agent: only the plain ask prints
+    assert.equal(ctx.out.length, 1);
+    assert.match(ctx.out[0], /^AMB-MSG from=bob kind=ask ref=#4491 /);
+    assert.deepEqual(stats, { accepted: 3, dropped: 1, reasons: { replay: 1 } });
+    // but every accepted note is in the inbox
+    assert.deepEqual(
+        amb.readInbox(alice).map((p) => p.ref),
+        ['amb-ping-abcd1234', 'amb-ping-abcd1234', '#4491'],
+    );
+    // one pong, to bob, on alice's topic
+    assert.equal(post.calls.length, 1);
+    assert.equal(post.calls[0][0], `https://ntfy.sh/${amb.readTopic(alice)}`);
+    const pong = amb.receive(bob, post.calls[0][1], NOW);
+    assert.equal(pong.ok, true);
+    assert.deepEqual(
+        { from: pong.payload.from, to: pong.payload.to, kind: pong.payload.kind, ref: pong.payload.ref, text: pong.payload.text },
+        { from: 'alice', to: 'bob', kind: 'answer', ref: 'amb-pong-abcd1234', text: 'alive' },
+    );
+    assert.equal(readStatus(alice).peers.bob.lastPingInTs, NOW);
+    assert.deepEqual(netCalls, []);
+});
+
+test('a pong prints nothing; status.json records it per peer, with rtt for our own ping', async () => {
+    const { alice, bob } = pair();
+    seedStatus(alice, { peers: { bob: { pingOut: { id: 'abcd1234', ts: NOW - 1500 } } } });
+    const pong = sealAs(bob, alice, payload({ kind: 'answer', ref: 'amb-pong-abcd1234', text: 'alive' }));
+    const plain = sealAs(bob, alice, payload({ kind: 'free', text: 'hello' }));
+    const ctx = newCtx();
+    await listenWith(alice, [ev('o1', undefined, 'open'), ev('m1', pong), ev('m2', plain)], ctx);
+    assert.equal(ctx.out.length, 1);
+    assert.match(ctx.out[0], /text="hello"$/);
+    assert.deepEqual(
+        amb.readInbox(alice).map((p) => p.ref ?? null),
+        ['amb-pong-abcd1234', '#4491'],
+    );
+    const s = readStatus(alice);
+    assert.equal(mode(path.join(alice, 'status.json')), 0o600);
+    assert.deepEqual(s.listener, { startedAt: NOW, lastEventTs: NOW, heartbeatMs: null });
+    const b = s.peers.bob;
+    assert.deepEqual(
+        { lastSeenTs: b.lastSeenTs, lastPongInTs: b.lastPongInTs, lastRttMs: b.lastRttMs, pongs: b.pongs },
+        { lastSeenTs: NOW, lastPongInTs: NOW, lastRttMs: 1500, pongs: true },
+    );
+    assert.equal(b.lastPingInTs, undefined);
+});
+
+test('a failing auto-reply logs one stderr line and listen goes on', async () => {
+    const { alice, bob } = pair();
+    const ping = sealAs(bob, alice, payload({ kind: 'ask', ref: 'amb-ping-0f0f0f0f', text: 'Alive check.' }));
+    const later = sealAs(bob, alice, payload({ kind: 'free', text: 'after the ping' }));
+    const ctx = newCtx();
+    const post = async () => {
+        throw new Error('ntfy POST failed: HTTP 500');
+    };
+    const stats = await listenWith(alice, [ev('m1', ping), ev('m2', later)], ctx, { post });
+    assert.equal(stats.accepted, 2);
+    assert.deepEqual(ctx.out.length, 1);
+    assert.match(ctx.out[0], /text="after the ping"$/);
+    const warns = ctx.err.filter((l) => /amb-pong-0f0f0f0f/.test(l));
+    assert.equal(warns.length, 1);
+    assert.match(warns[0], /^AMB-WARN .*to=bob .*HTTP 500/);
+});
+
+test('listen --heartbeat pings, every period, only trusted peers that have answered a ping before', async () => {
+    const { alice, bob } = pair();
+    const carol = tmpHome();
+    amb.addPeer(alice, amb.keygen(carol, 'carol', { now: NOW }));
+    // carol never answered a ping (maybe an old amb.mjs: our ping would wake her agent); dave is no longer trusted
+    seedStatus(alice, { peers: { bob: { pongs: true }, carol: { lastSeenTs: NOW - H }, dave: { pongs: true } } });
+    let clock = NOW;
+    const body = async function* () {
+        yield enc.encode(ev('o1', undefined, 'open'));
+        clock = NOW + 4 * M;
+        yield enc.encode(ev('k1', undefined, 'keepalive'));
+        clock = NOW + 5 * M;
+        yield enc.encode(ev('k2', undefined, 'keepalive'));
+    };
+    const post = spy();
+    const ctx = newCtx();
+    await listenWith(alice, body, ctx, { post, now: () => clock, heartbeatMs: 5 * M });
+    assert.equal(post.calls.length, 2); // at the start, then 5 min later
+    const asks = post.calls.map(([, wire], k) => amb.receive(bob, wire, NOW + k * 5 * M).payload);
+    for (const a of asks) {
+        assert.deepEqual([a.to, a.kind, a.text], ['bob', 'ask', amb.PING_TEXT]);
+        assert.match(a.ref, /^amb-ping-[0-9a-f]{8}$/);
+    }
+    assert.notEqual(asks[0].ref, asks[1].ref);
+    const s = readStatus(alice);
+    assert.deepEqual(s.peers.bob.pingOut, { id: asks[1].ref.slice('amb-ping-'.length), ts: NOW + 5 * M });
+    assert.equal(s.peers.carol.pingOut, undefined);
+    assert.deepEqual(s.listener, { startedAt: NOW, lastEventTs: NOW + 5 * M, heartbeatMs: 5 * M });
+    assert.deepEqual(ctx.out, []);
+    // off by default: no ping at all
+    const quiet = spy();
+    await listenWith(alice, [ev('o2', undefined, 'open')], newCtx(), { post: quiet });
+    assert.equal(quiet.calls.length, 0);
+    assert.equal(await amb.main(['listen', '--home', alice, '--heartbeat', '0'], cap()), 2);
+});
+
 test('sleep removes its abort listener when the timer fires', async () => {
     const ac = new AbortController();
     await amb.defaultSleep(1, ac.signal);
@@ -853,6 +966,120 @@ test('inbox prints the last 50 by default; --last N and --all', async () => {
     assert.equal((await run(['--last', '3'])).length, 3);
     assert.equal((await run(['--all'])).length, 60);
     assert.equal(await amb.main(['inbox', '--home', h, '--last', '0'], cap()), 2);
+});
+
+// A clock that only the injected sleep moves.
+function fakeTime(onSleep = () => {}) {
+    const t = { clock: NOW, sleeps: [] };
+    t.now = () => t.clock;
+    t.sleep = async (ms) => {
+        t.sleeps.push(ms);
+        t.clock += ms;
+        await onSleep(t);
+    };
+    return t;
+}
+
+test('ping sends an amb-ping ask and finds the pong in the inbox: AMB-ALIVE, exit 0', async () => {
+    const { alice, bob } = pair();
+    fs.writeFileSync(path.join(alice, 'listen.lock'), String(process.pid)); // a live listener on alice's folder
+    const post = spy();
+    let ask;
+    const t = fakeTime(async () => {
+        if (ask || post.calls.length === 0) return;
+        // bob's listener gets the ping and answers; alice's listener files the pong in her inbox
+        ask = amb.receive(bob, post.calls[0][1], t.clock).payload;
+        const bobPost = spy();
+        const pongRef = ask.ref.replace('amb-ping-', 'amb-pong-');
+        await amb.send(bob, { to: 'alice', kind: 'answer', ref: 'amb-pong-00000000', text: 'alive', now: t.clock }, { post: bobPost });
+        await amb.send(bob, { to: 'alice', kind: 'answer', ref: pongRef, text: 'alive', now: t.clock }, { post: bobPost });
+        for (const [, wire] of bobPost.calls) assert.equal(amb.receive(alice, wire, t.clock).ok, true);
+    });
+    const io = cap({ post, now: t.now, sleep: t.sleep });
+    assert.equal(await amb.main(['ping', '--home', alice, '--to', 'bob'], io), 0);
+    assert.equal(ask.kind, 'ask');
+    assert.match(ask.ref, /^amb-ping-[0-9a-f]{8}$/);
+    assert.equal(
+        ask.text,
+        'Alive check. An updated amb.mjs listener answers this by itself; if you read this, your amb.mjs is older: update it, or reply with anything.',
+    );
+    assert.deepEqual(io.outs, ['AMB-ALIVE peer=bob rtt=2000ms']);
+    assert.ok(t.sleeps.every((ms) => ms <= 2000));
+    assert.doesNotMatch(io.errs.join('\n'), /no listen/);
+    // ping updates status too
+    const b = readStatus(alice).peers.bob;
+    assert.deepEqual(
+        { pingOut: b.pingOut, lastRttMs: b.lastRttMs, pongs: b.pongs },
+        { pingOut: { id: ask.ref.slice('amb-ping-'.length), ts: NOW }, lastRttMs: 2000, pongs: true },
+    );
+    assert.deepEqual(netCalls, []);
+});
+
+test('status: one line for our listener, one per peer; alive=yes only for a recent pong; no network', async () => {
+    const { alice } = pair();
+    const carol = tmpHome();
+    amb.addPeer(alice, amb.keygen(carol, 'carol', { now: NOW }));
+    const run = async (args, at = NOW) => {
+        const io = cap({ now: () => at });
+        assert.equal(await amb.main(['status', '--home', alice, ...args], io), 0);
+        return io.outs;
+    };
+    // nothing yet
+    assert.deepEqual(await run([]), [
+        'AMB-STATUS listener running=no started=never last_event=never heartbeat=off',
+        'AMB-STATUS peer=bob alive=unknown last_seen=never last_pong=never rtt=- version=unknown',
+        'AMB-STATUS peer=carol alive=unknown last_seen=never last_pong=never rtt=- version=unknown',
+    ]);
+    const bob = { lastSeenTs: NOW - 3 * M, lastPongInTs: NOW - 3 * M, lastRttMs: 1840, pongs: true };
+    seedStatus(alice, { listener: { startedAt: NOW - 10 * M, lastEventTs: NOW - 40_000, heartbeatMs: null }, peers: { bob } });
+    fs.writeFileSync(path.join(alice, 'listen.lock'), String(process.pid));
+    assert.deepEqual(await run([]), [
+        'AMB-STATUS listener running=yes started=10m ago last_event=40s ago heartbeat=off',
+        'AMB-STATUS peer=bob alive=yes last_seen=3m ago last_pong=3m ago rtt=1840ms version=new',
+        'AMB-STATUS peer=carol alive=unknown last_seen=never last_pong=never rtt=- version=unknown',
+    ]);
+    assert.deepEqual(await run(['--to', 'bob']), [
+        'AMB-STATUS listener running=yes started=10m ago last_event=40s ago heartbeat=off',
+        'AMB-STATUS peer=bob alive=yes last_seen=3m ago last_pong=3m ago rtt=1840ms version=new',
+    ]);
+    // no heartbeat: a pong counts for 15 min
+    assert.match((await run(['--to', 'bob'], NOW + 12 * M))[1], /alive=yes last_seen=15m ago/);
+    assert.match((await run(['--to', 'bob'], NOW + 13 * M))[1], /alive=unknown last_seen=16m ago/);
+    // a heartbeat of 10 min: a pong counts for two periods
+    seedStatus(alice, { listener: { startedAt: NOW - 3 * H, lastEventTs: NOW, heartbeatMs: 10 * M }, peers: { bob } });
+    fs.rmSync(path.join(alice, 'listen.lock'));
+    const hb = await run(['--to', 'bob'], NOW + 17 * M);
+    assert.deepEqual(hb, [
+        'AMB-STATUS listener running=no started=3h ago last_event=17m ago heartbeat=10m',
+        'AMB-STATUS peer=bob alive=yes last_seen=20m ago last_pong=20m ago rtt=1840ms version=new',
+    ]);
+    assert.match((await run(['--to', 'bob'], NOW + 18 * M))[1], /alive=unknown/);
+    await assert.rejects(amb.main(['status', '--home', alice, '--to', 'nobody'], cap()), /unknown peer/);
+    assert.deepEqual(netCalls, []);
+});
+
+test('ping with no pong: AMB-NO-REPLY after --wait, exit 3; warns when no listen runs', async () => {
+    const { alice } = pair();
+    const post = spy();
+    const t = fakeTime();
+    const io = cap({ post, now: t.now, sleep: t.sleep });
+    assert.equal(await amb.main(['ping', '--home', alice, '--to', 'bob', '--wait', '5'], io), 3);
+    assert.equal(post.calls.length, 1); // still sent
+    assert.deepEqual(io.outs, ['AMB-NO-REPLY peer=bob after=5s']);
+    assert.equal(t.clock - NOW, 5000);
+    assert.ok(t.sleeps.every((ms) => ms <= 2000));
+    assert.match(io.errs.join('\n'), /no listen runs/);
+    // default wait is 90 s
+    const t90 = fakeTime();
+    const io90 = cap({ post: spy(), now: t90.now, sleep: t90.sleep });
+    assert.equal(await amb.main(['ping', '--home', alice, '--to', 'bob'], io90), 3);
+    assert.deepEqual(io90.outs, ['AMB-NO-REPLY peer=bob after=90s']);
+    // bad input
+    assert.equal(await amb.main(['ping', '--home', alice], cap({ post })), 2);
+    assert.equal(await amb.main(['ping', '--home', alice, '--to', 'bob', '--wait', '0'], cap({ post })), 2);
+    assert.match(amb.USAGE, /ping --to <peer>/);
+    assert.match(amb.USAGE, /status \[--to <peer>\]/);
+    assert.match(amb.USAGE, /listen \[--heartbeat <minutes>\]/);
 });
 
 test('the CLI ends by process.exitCode, never process.exit', () => {
