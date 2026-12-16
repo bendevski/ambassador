@@ -637,6 +637,17 @@ export function readInbox(home, since = 0) {
     return out;
 }
 
+// ---------- alive ping ----------
+
+// A ping is an ordinary `ask`, so a peer on an older amb.mjs still accepts it (its schema refuses new
+// kinds). Refs use `-`, not `:`: REF_RE, old and new, has no `:`. An updated listener answers by itself.
+const PING_REF_RE = /^amb-ping-([a-z0-9]{1,32})$/;
+export const PING_TEXT =
+    'Alive check. An updated amb.mjs listener answers this by itself; if you read this, your amb.mjs is older: update it, or reply with anything.';
+export const PING_WAIT_S = 90;
+export const PING_POLL_MS = 2000;
+const pongRef = (id) => `amb-pong-${id}`;
+
 // ---------- listen ----------
 
 export const defaultSleep = (ms, signal) =>
@@ -659,6 +670,16 @@ function pidAlive(pid) {
         return true;
     } catch (e) {
         return e.code === 'EPERM';
+    }
+}
+
+/** True when listen.lock names a live process: some listen is filing notes into this folder's inbox. */
+function listenRuns(home) {
+    try {
+        const pid = Number(fs.readFileSync(f(home, 'listen.lock'), 'utf8').trim());
+        return Number.isSafeInteger(pid) && pid > 0 && pidAlive(pid);
+    } catch {
+        return false;
     }
 }
 
@@ -697,8 +718,10 @@ function takeLock(home) {
 
 /**
  * Stream https://ntfy.sh/<topic>/json, reconnecting with backoff, resuming from the
- * last persisted ntfy message id. deps: fetch, base, out, err, signal, sleep, now.
+ * last persisted ntfy message id. deps: fetch, base, out, err, signal, sleep, now, post (send's POST seam).
  * Stops (throws) on a key-folder file it cannot read or write, naming it.
+ * An accepted `ask` with ref amb-ping-<id> also gets an automatic `answer` amb-pong-<id>, text "alive",
+ * once per id. A failed answer is one AMB-WARN line; listen goes on.
  */
 export async function listen(home, deps = {}) {
     const {
@@ -709,10 +732,29 @@ export async function listen(home, deps = {}) {
         signal,
         sleep = defaultSleep,
         now = Date.now,
+        post,
     } = deps;
     loadMe(home);
     readTopic(home);
     const release = takeLock(home);
+    // Pongs post in the background so a slow POST never holds up the stream; listen waits for them before it returns.
+    const pongs = new Set();
+    const answered = new Set();
+    const pong = (p) => {
+        const m = p.kind === 'ask' && typeof p.ref === 'string' ? PING_REF_RE.exec(p.ref) : null;
+        if (!m || answered.has(p.from + ' ' + m[1])) return;
+        answered.add(p.from + ' ' + m[1]);
+        const ref = pongRef(m[1]);
+        const job = (async () => {
+            try {
+                await send(home, { to: p.from, kind: 'answer', ref, text: 'alive', now: now() }, { post, base });
+            } catch (e) {
+                err(`AMB-WARN auto-reply failed to=${p.from} ref=${ref} (${String(e?.message || e).slice(0, 80)})`);
+            }
+        })();
+        pongs.add(job);
+        job.finally(() => pongs.delete(job));
+    };
     try {
         const stats = { accepted: 0, dropped: 0, reasons: {} };
         const statsLine = () =>
@@ -737,6 +779,7 @@ export async function listen(home, deps = {}) {
             if (!ev || ev.event !== 'message') return;
             const t = now();
             const r = typeof ev.message === 'string' ? receive(home, ev.message, t, show) : { ok: false, reason: 'malformed' };
+            if (r.ok) pong(r.payload);
             if (!r.ok && !r.silent) {
                 stats.dropped++;
                 stats.reasons[r.reason] = (stats.reasons[r.reason] || 0) + 1;
@@ -789,6 +832,7 @@ export async function listen(home, deps = {}) {
         }
         return stats;
     } finally {
+        await Promise.allSettled([...pongs]);
         release();
     }
 }
@@ -807,6 +851,7 @@ const COMMANDS = {
     send: [0, { to: 'value', kind: 'value', ref: 'value', text: 'value', 'dry-run': 'bool' }],
     listen: [0, {}],
     inbox: [0, { since: 'value', last: 'value', all: 'bool' }],
+    ping: [0, { to: 'value', wait: 'value' }],
 };
 
 function parseArgs(argv) {
@@ -861,7 +906,7 @@ function readCapped(fd, cap) {
     return buf.subarray(0, n).toString('utf8');
 }
 
-const USAGE = `usage:
+export const USAGE = `usage:
   node amb.mjs channels                           list channels (key folders)
   node amb.mjs keygen --me <name> [--force]       make keys; print public bundle and fingerprint
   node amb.mjs pubkey                             print our public bundle and fingerprint again
@@ -872,14 +917,17 @@ const USAGE = `usage:
   node amb.mjs send --to <peer> --kind <kind> [--ref <ref>] --text <text|-> [--dry-run]
   node amb.mjs listen                             stream, verify, print AMB-MSG lines (one per key folder)
   node amb.mjs inbox [--since <unix-ms|date, UTC>] [--last <n> | --all]   past notes, last 50 by default
+  node amb.mjs ping --to <peer> [--wait <seconds, default ${PING_WAIT_S}>]
+                                                  is their listen up? AMB-ALIVE (exit 0) or AMB-NO-REPLY (exit 3);
+                                                  needs our own listen running to see the reply
   text over 600 characters goes as numbered parts "(1/n) ...", at most ${MAX_PARTS}
 every command takes --channel <name> (folder ~/.config/ambassador/<name>; optional when there is only one)
   or --home <dir>; the order is --home, then $AMB_HOME, then --channel
-kinds: ${KINDS.join(', ')}`;
+kinds: ${KINDS.join(', ')} (ping sends an ask with ref amb-ping-<id>; the reply is an answer with ref amb-pong-<id>)`;
 
 /**
- * Run one command. io: out, err, plus test seams post (send), stdinFd, now, env, homedir. Returns the
- * exit code: 0 ok, 2 usage. Other errors reject.
+ * Run one command. io: out, err, plus test seams post (send, listen, ping), stdinFd, now, sleep (ping),
+ * env, homedir. Returns the exit code: 0 ok, 2 usage, 3 ping got no reply. Other errors reject.
  */
 export async function main(argv, io = {}) {
     const { out = console.log, err = console.error } = io;
@@ -955,8 +1003,34 @@ async function run({ cmd, pos, flags }, io, out, err) {
             const ac = new AbortController();
             process.once('SIGINT', () => ac.abort());
             process.once('SIGTERM', () => ac.abort());
-            await listen(home, { signal: ac.signal, out, err });
+            await listen(home, { signal: ac.signal, out, err, post: io.post });
             return 0;
+        }
+        case 'ping': {
+            if (flags.to === undefined) throw new UsageError('ping needs --to <peer>');
+            if (flags.wait !== undefined && !/^[1-9]\d{0,4}$/.test(flags.wait))
+                throw new UsageError('ping: --wait needs whole seconds above 0');
+            const waitS = Number(flags.wait ?? PING_WAIT_S);
+            const clock = io.now ?? Date.now;
+            const sleep = io.sleep ?? defaultSleep;
+            if (!listenRuns(home))
+                err(`AMB-WARN no listen runs on ${home}: the reply lands only through a running listen, so it can't be seen. Sending anyway.`);
+            const id = crypto.randomBytes(4).toString('hex');
+            const ref = pongRef(id);
+            const t0 = clock();
+            await send(home, { to: flags.to, kind: 'ask', ref: `amb-ping-${id}`, text: PING_TEXT, now: t0 }, { post: io.post });
+            const deadline = t0 + waitS * 1000;
+            for (;;) {
+                if (readInbox(home).some((p) => p.from === flags.to && p.kind === 'answer' && p.ref === ref)) {
+                    out(`AMB-ALIVE peer=${flags.to} rtt=${clock() - t0}ms`);
+                    return 0;
+                }
+                const left = deadline - clock();
+                if (left <= 0) break;
+                await sleep(Math.min(PING_POLL_MS, left));
+            }
+            out(`AMB-NO-REPLY peer=${flags.to} after=${waitS}s`);
+            return 3;
         }
         case 'inbox': {
             let since = 0;

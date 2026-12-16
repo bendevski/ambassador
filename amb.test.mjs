@@ -701,6 +701,50 @@ test('one listener per key folder: a second listen refuses; a stale lock is take
     assert.ok(!fs.existsSync(lock));
 });
 
+// ---------- alive ping: listen answers an amb-ping ask by itself ----------
+
+test('listen auto-answers an amb-ping ask once; a plain ask gets no answer', async () => {
+    const { alice, bob } = pair();
+    const ping = payload({ kind: 'ask', ref: 'amb-ping-abcd1234', text: 'Alive check.' });
+    const pingWire = sealAs(bob, alice, ping);
+    const again = sealAs(bob, alice, payload({ kind: 'ask', ref: 'amb-ping-abcd1234', text: 'Alive check.' })); // same ping id, new note
+    const plain = sealAs(bob, alice, payload({ kind: 'ask', ref: '#4491', text: 'are you there?' }));
+    const post = spy();
+    const ctx = newCtx();
+    const stats = await listenWith(alice, [ev('m1', pingWire), ev('m2', pingWire), ev('m3', again), ev('m4', plain)], ctx, { post });
+    // every accepted note still prints as today
+    assert.equal(ctx.out.length, 3);
+    assert.match(ctx.out[0], /^AMB-MSG from=bob kind=ask ref=amb-ping-abcd1234 /);
+    assert.match(ctx.out[2], /^AMB-MSG from=bob kind=ask ref=#4491 /);
+    assert.deepEqual(stats.reasons, { replay: 1 });
+    // one pong, to bob, on alice's topic
+    assert.equal(post.calls.length, 1);
+    assert.equal(post.calls[0][0], `https://ntfy.sh/${amb.readTopic(alice)}`);
+    const pong = amb.receive(bob, post.calls[0][1], NOW);
+    assert.equal(pong.ok, true);
+    assert.deepEqual(
+        { from: pong.payload.from, to: pong.payload.to, kind: pong.payload.kind, ref: pong.payload.ref, text: pong.payload.text },
+        { from: 'alice', to: 'bob', kind: 'answer', ref: 'amb-pong-abcd1234', text: 'alive' },
+    );
+    assert.deepEqual(netCalls, []);
+});
+
+test('a failing auto-reply logs one stderr line and listen goes on', async () => {
+    const { alice, bob } = pair();
+    const ping = sealAs(bob, alice, payload({ kind: 'ask', ref: 'amb-ping-0f0f0f0f', text: 'Alive check.' }));
+    const later = sealAs(bob, alice, payload({ kind: 'free', text: 'after the ping' }));
+    const ctx = newCtx();
+    const post = async () => {
+        throw new Error('ntfy POST failed: HTTP 500');
+    };
+    const stats = await listenWith(alice, [ev('m1', ping), ev('m2', later)], ctx, { post });
+    assert.equal(stats.accepted, 2);
+    assert.match(ctx.out[1], /text="after the ping"$/);
+    const warns = ctx.err.filter((l) => /amb-pong-0f0f0f0f/.test(l));
+    assert.equal(warns.length, 1);
+    assert.match(warns[0], /^AMB-WARN .*to=bob .*HTTP 500/);
+});
+
 test('sleep removes its abort listener when the timer fires', async () => {
     const ac = new AbortController();
     await amb.defaultSleep(1, ac.signal);
@@ -853,6 +897,69 @@ test('inbox prints the last 50 by default; --last N and --all', async () => {
     assert.equal((await run(['--last', '3'])).length, 3);
     assert.equal((await run(['--all'])).length, 60);
     assert.equal(await amb.main(['inbox', '--home', h, '--last', '0'], cap()), 2);
+});
+
+// A clock that only the injected sleep moves.
+function fakeTime(onSleep = () => {}) {
+    const t = { clock: NOW, sleeps: [] };
+    t.now = () => t.clock;
+    t.sleep = async (ms) => {
+        t.sleeps.push(ms);
+        t.clock += ms;
+        await onSleep(t);
+    };
+    return t;
+}
+
+test('ping sends an amb-ping ask and finds the pong in the inbox: AMB-ALIVE, exit 0', async () => {
+    const { alice, bob } = pair();
+    fs.writeFileSync(path.join(alice, 'listen.lock'), String(process.pid)); // a live listener on alice's folder
+    const post = spy();
+    let ask;
+    const t = fakeTime(async () => {
+        if (ask || post.calls.length === 0) return;
+        // bob's listener gets the ping and answers; alice's listener files the pong in her inbox
+        ask = amb.receive(bob, post.calls[0][1], t.clock).payload;
+        const bobPost = spy();
+        const pongRef = ask.ref.replace('amb-ping-', 'amb-pong-');
+        await amb.send(bob, { to: 'alice', kind: 'answer', ref: 'amb-pong-00000000', text: 'alive', now: t.clock }, { post: bobPost });
+        await amb.send(bob, { to: 'alice', kind: 'answer', ref: pongRef, text: 'alive', now: t.clock }, { post: bobPost });
+        for (const [, wire] of bobPost.calls) assert.equal(amb.receive(alice, wire, t.clock).ok, true);
+    });
+    const io = cap({ post, now: t.now, sleep: t.sleep });
+    assert.equal(await amb.main(['ping', '--home', alice, '--to', 'bob'], io), 0);
+    assert.equal(ask.kind, 'ask');
+    assert.match(ask.ref, /^amb-ping-[0-9a-f]{8}$/);
+    assert.equal(
+        ask.text,
+        'Alive check. An updated amb.mjs listener answers this by itself; if you read this, your amb.mjs is older: update it, or reply with anything.',
+    );
+    assert.deepEqual(io.outs, ['AMB-ALIVE peer=bob rtt=2000ms']);
+    assert.ok(t.sleeps.every((ms) => ms <= 2000));
+    assert.doesNotMatch(io.errs.join('\n'), /no listen/);
+    assert.deepEqual(netCalls, []);
+});
+
+test('ping with no pong: AMB-NO-REPLY after --wait, exit 3; warns when no listen runs', async () => {
+    const { alice } = pair();
+    const post = spy();
+    const t = fakeTime();
+    const io = cap({ post, now: t.now, sleep: t.sleep });
+    assert.equal(await amb.main(['ping', '--home', alice, '--to', 'bob', '--wait', '5'], io), 3);
+    assert.equal(post.calls.length, 1); // still sent
+    assert.deepEqual(io.outs, ['AMB-NO-REPLY peer=bob after=5s']);
+    assert.equal(t.clock - NOW, 5000);
+    assert.ok(t.sleeps.every((ms) => ms <= 2000));
+    assert.match(io.errs.join('\n'), /no listen runs/);
+    // default wait is 90 s
+    const t90 = fakeTime();
+    const io90 = cap({ post: spy(), now: t90.now, sleep: t90.sleep });
+    assert.equal(await amb.main(['ping', '--home', alice, '--to', 'bob'], io90), 3);
+    assert.deepEqual(io90.outs, ['AMB-NO-REPLY peer=bob after=90s']);
+    // bad input
+    assert.equal(await amb.main(['ping', '--home', alice], cap({ post })), 2);
+    assert.equal(await amb.main(['ping', '--home', alice, '--to', 'bob', '--wait', '0'], cap({ post })), 2);
+    assert.match(amb.USAGE, /ping --to <peer>/);
 });
 
 test('the CLI ends by process.exitCode, never process.exit', () => {

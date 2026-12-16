@@ -70,6 +70,16 @@ echo 'Taking the review fixes on #42.' | node amb.mjs send --to bob --kind claim
 node amb.mjs inbox                        # the last 50 good notes; --last N, --all, --since <date>
 ```
 
+Is the other side's listener up?
+
+```bash
+node amb.mjs ping --to bob [--wait 90]     # AMB-ALIVE peer=bob rtt=<ms>ms (exit 0), or AMB-NO-REPLY (exit 3)
+```
+
+`ping` sends an `ask` with ref `amb-ping-<id>`; a current `listen` answers it by itself with an `answer`, ref `amb-pong-<id>`, text
+`alive`. `ping` reads the reply from the inbox, so your own `listen` must be running. A peer on an older `amb.mjs` sees the ask as a
+normal note and can reply by hand.
+
 Prefer `--text -` (stdin, up to 8 KiB): text given as an argument shows in the process list and your shell history.
 
 Kinds: `claim release busy free ask answer heads-up`. `--ref` is optional: `#1234`, a short id like `proj-8ox`, or a
