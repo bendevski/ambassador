@@ -642,11 +642,115 @@ export function readInbox(home, since = 0) {
 // A ping is an ordinary `ask`, so a peer on an older amb.mjs still accepts it (its schema refuses new
 // kinds). Refs use `-`, not `:`: REF_RE, old and new, has no `:`. An updated listener answers by itself.
 const PING_REF_RE = /^amb-ping-([a-z0-9]{1,32})$/;
+const PONG_REF_RE = /^amb-pong-([a-z0-9]{1,32})$/;
 export const PING_TEXT =
     'Alive check. An updated amb.mjs listener answers this by itself; if you read this, your amb.mjs is older: update it, or reply with anything.';
 export const PING_WAIT_S = 90;
 export const PING_POLL_MS = 2000;
+// Without a heartbeat, a pong says "alive" for 15 min; with one, for two heartbeat periods.
+export const ALIVE_NO_HEARTBEAT_MS = 15 * 60_000;
 const pongRef = (id) => `amb-pong-${id}`;
+const pingId = (p) => (p.kind === 'ask' && typeof p.ref === 'string' ? PING_REF_RE.exec(p.ref)?.[1] : undefined);
+const pongId = (p) => (p.kind === 'answer' && typeof p.ref === 'string' ? PONG_REF_RE.exec(p.ref)?.[1] : undefined);
+
+// status.json: what listen and ping learned, so `status` can answer with no network.
+// { listener: { startedAt, lastEventTs, heartbeatMs }, peers: { <name>: { lastSeenTs, lastPingInTs,
+//   lastPongInTs, lastRttMs, pongs, pingOut: { id, ts } } } }. pongs: true once the peer ever answered a
+// ping, so it runs a listen that answers by itself. pingOut is our last ping to them, for the rtt.
+// Derived data: a missing or corrupt file starts over instead of stopping listen.
+function readStatus(home) {
+    let s;
+    try {
+        s = readJson(f(home, 'status.json'), null);
+    } catch (e) {
+        if (!(e instanceof LocalFileError) || !/^corrupt/.test(e.message)) throw e;
+    }
+    const obj = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {});
+    s = obj(s);
+    return { listener: obj(s.listener), peers: obj(s.peers) };
+}
+
+function updateStatus(home, fn) {
+    const s = readStatus(home);
+    fn(s);
+    writeSecure(f(home, 'status.json'), JSON.stringify(s));
+}
+
+const peerStatus = (s, name) => (s.peers[name] = s.peers[name] && typeof s.peers[name] === 'object' ? s.peers[name] : {});
+
+// What an accepted note tells us about its sender.
+function noteSeen(s, p, t) {
+    const ps = peerStatus(s, p.from);
+    ps.lastSeenTs = t;
+    if (pingId(p) !== undefined) ps.lastPingInTs = t;
+    const id = pongId(p);
+    if (id !== undefined) {
+        ps.lastPongInTs = t;
+        ps.pongs = true;
+        if (ps.pingOut?.id === id && Number.isFinite(ps.pingOut.ts)) ps.lastRttMs = t - ps.pingOut.ts;
+    }
+}
+
+/** Send one ping and note it in status.json as our last ping to that peer. Returns the ping id. */
+async function sendPing(home, to, now, deps) {
+    const id = crypto.randomBytes(4).toString('hex');
+    if (!loadPeer(home, to)) throw new Error(`unknown peer "${to}" (run add-peer first)`);
+    updateStatus(home, (s) => {
+        peerStatus(s, to).pingOut = { id, ts: now };
+    });
+    await send(home, { to, kind: 'ask', ref: `amb-ping-${id}`, text: PING_TEXT, now }, deps);
+    return id;
+}
+
+// "3m ago": seconds under a minute, minutes under an hour, hours under two days, then days.
+function ago(ts, now) {
+    if (!Number.isFinite(ts)) return 'never';
+    const s = Math.max(0, Math.floor((now - ts) / 1000));
+    if (s < 60) return `${s}s ago`;
+    if (s < 3600) return `${Math.floor(s / 60)}m ago`;
+    if (s < 48 * 3600) return `${Math.floor(s / 3600)}h ago`;
+    return `${Math.floor(s / 86400)}d ago`;
+}
+
+function trustedPeers(home) {
+    try {
+        return fs
+            .readdirSync(path.join(home, 'peers'))
+            .filter((n) => n.endsWith('.json'))
+            .map((n) => n.slice(0, -5))
+            .filter((n) => NAME_RE.test(n));
+    } catch (e) {
+        if (e.code === 'ENOENT') return [];
+        throw e;
+    }
+}
+
+/** AMB-STATUS lines: our listener first, then each peer (trusted or in status.json), or only `to`. */
+export function statusLines(home, { to, now = Date.now() } = {}) {
+    const s = readStatus(home);
+    const L = s.listener;
+    const hb = Number.isFinite(L.heartbeatMs) && L.heartbeatMs > 0 ? L.heartbeatMs : null;
+    const lines = [
+        `AMB-STATUS listener running=${listenRuns(home) ? 'yes' : 'no'} started=${ago(L.startedAt, now)} ` +
+            `last_event=${ago(L.lastEventTs, now)} heartbeat=${hb ? `${Math.round(hb / 60_000)}m` : 'off'}`,
+    ];
+    let names = [...new Set([...trustedPeers(home), ...Object.keys(s.peers).filter((n) => NAME_RE.test(n))])].sort();
+    if (to !== undefined) {
+        if (!names.includes(to)) throw new Error(`unknown peer "${to}"`);
+        names = [to];
+    }
+    const window = hb ? 2 * hb : ALIVE_NO_HEARTBEAT_MS;
+    for (const name of names) {
+        const ps = s.peers[name] && typeof s.peers[name] === 'object' ? s.peers[name] : {};
+        const alive = Number.isFinite(ps.lastPongInTs) && now - ps.lastPongInTs <= window;
+        lines.push(
+            `AMB-STATUS peer=${name} alive=${alive ? 'yes' : 'unknown'} last_seen=${ago(ps.lastSeenTs, now)} ` +
+                `last_pong=${ago(ps.lastPongInTs, now)} rtt=${Number.isFinite(ps.lastRttMs) ? `${ps.lastRttMs}ms` : '-'} ` +
+                `version=${ps.pongs === true ? 'new' : 'unknown'}`,
+        );
+    }
+    return lines;
+}
 
 // ---------- listen ----------
 
@@ -718,10 +822,12 @@ function takeLock(home) {
 
 /**
  * Stream https://ntfy.sh/<topic>/json, reconnecting with backoff, resuming from the
- * last persisted ntfy message id. deps: fetch, base, out, err, signal, sleep, now, post (send's POST seam).
- * Stops (throws) on a key-folder file it cannot read or write, naming it.
- * An accepted `ask` with ref amb-ping-<id> also gets an automatic `answer` amb-pong-<id>, text "alive",
- * once per id. A failed answer is one AMB-WARN line; listen goes on.
+ * last persisted ntfy message id. deps: fetch, base, out, err, signal, sleep, now, post (send's POST seam),
+ * heartbeatMs. Stops (throws) on a key-folder file it cannot read or write, naming it.
+ * Pings and pongs are silent: they go to the inbox and status.json, never to `out`, so they wake no agent.
+ * An accepted `ask` with ref amb-ping-<id> gets an automatic `answer` amb-pong-<id>, text "alive", once
+ * per id. With heartbeatMs, every period it pings each trusted peer that has answered a ping before (an
+ * older peer would print our ping and wake its agent). A failed send is one AMB-WARN line; listen goes on.
  */
 export async function listen(home, deps = {}) {
     const {
@@ -733,29 +839,46 @@ export async function listen(home, deps = {}) {
         sleep = defaultSleep,
         now = Date.now,
         post,
+        heartbeatMs = null,
     } = deps;
     loadMe(home);
     readTopic(home);
     const release = takeLock(home);
-    // Pongs post in the background so a slow POST never holds up the stream; listen waits for them before it returns.
-    const pongs = new Set();
-    const answered = new Set();
-    const pong = (p) => {
-        const m = p.kind === 'ask' && typeof p.ref === 'string' ? PING_REF_RE.exec(p.ref) : null;
-        if (!m || answered.has(p.from + ' ' + m[1])) return;
-        answered.add(p.from + ' ' + m[1]);
-        const ref = pongRef(m[1]);
+    // Pings and pongs post in the background so a slow POST never holds up the stream; listen waits for them before it returns.
+    const jobs = new Set();
+    const background = (what, fn) => {
         const job = (async () => {
             try {
-                await send(home, { to: p.from, kind: 'answer', ref, text: 'alive', now: now() }, { post, base });
+                await fn();
             } catch (e) {
-                err(`AMB-WARN auto-reply failed to=${p.from} ref=${ref} (${String(e?.message || e).slice(0, 80)})`);
+                err(`AMB-WARN ${what} (${String(e?.message || e).slice(0, 80)})`);
             }
         })();
-        pongs.add(job);
-        job.finally(() => pongs.delete(job));
+        jobs.add(job);
+        job.finally(() => jobs.delete(job));
+    };
+    const answered = new Set();
+    const pong = (p) => {
+        const id = pingId(p);
+        if (id === undefined || answered.has(p.from + ' ' + id)) return;
+        answered.add(p.from + ' ' + id);
+        const ref = pongRef(id);
+        background(`auto-reply failed to=${p.from} ref=${ref}`, () =>
+            send(home, { to: p.from, kind: 'answer', ref, text: 'alive', now: now() }, { post, base }),
+        );
+    };
+    let lastBeat = -Infinity;
+    const beat = (t) => {
+        if (!heartbeatMs || t - lastBeat < heartbeatMs) return;
+        lastBeat = t;
+        for (const [name, ps] of Object.entries(readStatus(home).peers))
+            if (ps?.pongs === true && NAME_RE.test(name) && loadPeer(home, name))
+                background(`heartbeat ping failed to=${name}`, () => sendPing(home, name, t, { post, base }));
     };
     try {
+        updateStatus(home, (s) => {
+            s.listener = { startedAt: now(), lastEventTs: null, heartbeatMs: heartbeatMs || null };
+        });
         const stats = { accepted: 0, dropped: 0, reasons: {} };
         const statsLine = () =>
             `AMB-STATS accepted=${stats.accepted} dropped=${stats.dropped} ` +
@@ -765,7 +888,7 @@ export async function listen(home, deps = {}) {
         let lastStats = -Infinity;
         const show = (p) => {
             stats.accepted++;
-            out(formatLine(p));
+            if (pingId(p) === undefined && pongId(p) === undefined) out(formatLine(p));
         };
 
         const handleLine = (line) => {
@@ -776,10 +899,23 @@ export async function listen(home, deps = {}) {
             } catch {
                 return;
             }
-            if (!ev || ev.event !== 'message') return;
+            if (!ev || typeof ev !== 'object') return;
             const t = now();
+            if (ev.event !== 'message') {
+                // open, keepalive (ntfy sends one about every 45 s): proof the stream lives, and the heartbeat's clock
+                updateStatus(home, (s) => {
+                    s.listener.lastEventTs = t;
+                });
+                beat(t);
+                return;
+            }
             const r = typeof ev.message === 'string' ? receive(home, ev.message, t, show) : { ok: false, reason: 'malformed' };
+            updateStatus(home, (s) => {
+                s.listener.lastEventTs = t;
+                if (r.ok) noteSeen(s, r.payload, t);
+            });
             if (r.ok) pong(r.payload);
+            beat(t);
             if (!r.ok && !r.silent) {
                 stats.dropped++;
                 stats.reasons[r.reason] = (stats.reasons[r.reason] || 0) + 1;
@@ -832,7 +968,7 @@ export async function listen(home, deps = {}) {
         }
         return stats;
     } finally {
-        await Promise.allSettled([...pongs]);
+        await Promise.allSettled([...jobs]);
         release();
     }
 }
@@ -849,9 +985,10 @@ const COMMANDS = {
     'set-topic': [1, {}],
     topic: [0, {}],
     send: [0, { to: 'value', kind: 'value', ref: 'value', text: 'value', 'dry-run': 'bool' }],
-    listen: [0, {}],
+    listen: [0, { heartbeat: 'value' }],
     inbox: [0, { since: 'value', last: 'value', all: 'bool' }],
     ping: [0, { to: 'value', wait: 'value' }],
+    status: [0, { to: 'value' }],
 };
 
 function parseArgs(argv) {
@@ -915,11 +1052,15 @@ export const USAGE = `usage:
   node amb.mjs set-topic <topic>                  use a shared ntfy topic
   node amb.mjs topic                              print current topic
   node amb.mjs send --to <peer> --kind <kind> [--ref <ref>] --text <text|-> [--dry-run]
-  node amb.mjs listen                             stream, verify, print AMB-MSG lines (one per key folder)
+  node amb.mjs listen [--heartbeat <minutes>]     stream, verify, print AMB-MSG lines (one per key folder);
+                                                  pings and pongs print nothing (status.json); --heartbeat pings,
+                                                  every N minutes, the peers that have answered a ping before
   node amb.mjs inbox [--since <unix-ms|date, UTC>] [--last <n> | --all]   past notes, last 50 by default
   node amb.mjs ping --to <peer> [--wait <seconds, default ${PING_WAIT_S}>]
                                                   is their listen up? AMB-ALIVE (exit 0) or AMB-NO-REPLY (exit 3);
                                                   needs our own listen running to see the reply
+  node amb.mjs status [--to <peer>]               what listen and ping learned: our listener, then each peer
+                                                  (alive=yes: a pong in the last 15 min, or 2 heartbeats); offline
   text over 600 characters goes as numbered parts "(1/n) ...", at most ${MAX_PARTS}
 every command takes --channel <name> (folder ~/.config/ambassador/<name>; optional when there is only one)
   or --home <dir>; the order is --home, then $AMB_HOME, then --channel
@@ -1003,7 +1144,10 @@ async function run({ cmd, pos, flags }, io, out, err) {
             const ac = new AbortController();
             process.once('SIGINT', () => ac.abort());
             process.once('SIGTERM', () => ac.abort());
-            await listen(home, { signal: ac.signal, out, err, post: io.post });
+            if (flags.heartbeat !== undefined && !/^[1-9]\d{0,3}$/.test(flags.heartbeat))
+                throw new UsageError('listen: --heartbeat needs whole minutes above 0');
+            const heartbeatMs = flags.heartbeat === undefined ? null : Number(flags.heartbeat) * 60_000;
+            await listen(home, { signal: ac.signal, out, err, post: io.post, heartbeatMs });
             return 0;
         }
         case 'ping': {
@@ -1015,14 +1159,18 @@ async function run({ cmd, pos, flags }, io, out, err) {
             const sleep = io.sleep ?? defaultSleep;
             if (!listenRuns(home))
                 err(`AMB-WARN no listen runs on ${home}: the reply lands only through a running listen, so it can't be seen. Sending anyway.`);
-            const id = crypto.randomBytes(4).toString('hex');
-            const ref = pongRef(id);
             const t0 = clock();
-            await send(home, { to: flags.to, kind: 'ask', ref: `amb-ping-${id}`, text: PING_TEXT, now: t0 }, { post: io.post });
+            const ref = pongRef(await sendPing(home, flags.to, t0, { post: io.post }));
             const deadline = t0 + waitS * 1000;
             for (;;) {
                 if (readInbox(home).some((p) => p.from === flags.to && p.kind === 'answer' && p.ref === ref)) {
-                    out(`AMB-ALIVE peer=${flags.to} rtt=${clock() - t0}ms`);
+                    const rtt = clock() - t0;
+                    updateStatus(home, (s) => {
+                        const ps = peerStatus(s, flags.to);
+                        ps.lastRttMs = rtt;
+                        ps.pongs = true;
+                    });
+                    out(`AMB-ALIVE peer=${flags.to} rtt=${rtt}ms`);
                     return 0;
                 }
                 const left = deadline - clock();
@@ -1032,6 +1180,9 @@ async function run({ cmd, pos, flags }, io, out, err) {
             out(`AMB-NO-REPLY peer=${flags.to} after=${waitS}s`);
             return 3;
         }
+        case 'status':
+            for (const line of statusLines(home, { to: flags.to, now })) out(line);
+            return 0;
         case 'inbox': {
             let since = 0;
             if (flags.since !== undefined) {

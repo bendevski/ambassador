@@ -80,6 +80,19 @@ node amb.mjs ping --to bob [--wait 90]     # AMB-ALIVE peer=bob rtt=<ms>ms (exit
 `alive`. `ping` reads the reply from the inbox, so your own `listen` must be running. A peer on an older `amb.mjs` sees the ask as a
 normal note and can reply by hand.
 
+Pings and pongs cost no agent tokens: `listen` prints no line for them. They still go to the inbox, and into `status.json` in the key
+folder. `status` reads that file, with no network:
+
+```bash
+node amb.mjs status [--to bob]
+# AMB-STATUS listener running=yes started=2h ago last_event=40s ago heartbeat=10m
+# AMB-STATUS peer=bob alive=yes last_seen=3m ago last_pong=3m ago rtt=1840ms version=new
+```
+
+`alive=yes` means a pong in the last 15 minutes (with a heartbeat: the last two periods); otherwise `alive=unknown`. `version=new`
+means the peer has answered a ping, so its `listen` answers by itself. `listen --heartbeat <minutes>` (off by default) pings every N
+minutes, but only peers with `version=new`: an older peer would print the ping and wake its agent.
+
 Prefer `--text -` (stdin, up to 8 KiB): text given as an argument shows in the process list and your shell history.
 
 Kinds: `claim release busy free ask answer heads-up`. `--ref` is optional: `#1234`, a short id like `proj-8ox`, or a
@@ -87,7 +100,7 @@ Kinds: `claim release busy free ask answer heads-up`. `--ref` is optional: `#123
 spaces and newlines. Longer text goes as numbered notes `(1/3) ...`, at most 20, each checked before the first is posted. `--dry-run`
 checks without posting. `send` refuses text that looks like a key or token.
 
-`listen` prints one line per good note, in arrival order:
+`listen` prints one line per good note (pings and pongs excepted), in arrival order:
 
 ```
 AMB-MSG from=bob kind=claim ref=#42 id=<uuid> ts=<ms> text="<json-escaped text>"
